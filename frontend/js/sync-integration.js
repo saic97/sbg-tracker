@@ -61,24 +61,199 @@
     }, 150);
   }
 
-  async function syncStateFromServer() {
+  // True once window.state came from (or was confirmed current by) the
+  // server during this page load. Until then the tab shows the local copy.
+  let _serverConfirmed = false;
+  // Version of the IndexedDB copy hydrated into window.state, if any.
+  let _hydratedVersion = null;
+
+  // opts.ifNoneMatch: version of the copy on screen; a 304 confirms it.
+  async function syncStateFromServer(opts = {}) {
     if (!window.api || !window.api.enabled) return false;
     try {
-      const res = await window.api.getState();
+      const res = await window.api.getState({ ifNoneMatch: opts.ifNoneMatch });
       if (res && res.state && Object.keys(res.state).length > 0) {
         const local = { ...window.state };
         window.state = { ...local, ...res.state };
         window.state.bulkSelectionMode = false;
         window.state.bulkSelectedTaskIds = [];
         window.lastSyncedState = JSON.parse(JSON.stringify(window.state));
+        if (typeof window.api.markBaselineExact === 'function') window.api.markBaselineExact(res.version);
+        _serverConfirmed = true;
+        _hydratedVersion = null;
         window.api.cacheState(window.state);
         return true;
+      }
+      if (res === null && typeof opts.ifNoneMatch === 'number') {
+        _serverConfirmed = true;   // 304: the copy on screen is current
       }
     } catch (err) {
       console.warn('Could not load state from backend (using local cache):', err.message);
     }
     return false;
   }
+
+  // ---- local copy: IndexedDB hydration + slim localStorage -----------------
+  // Keys that belong to THIS device/person and must never be taken from the
+  // cached workspace (same list api.js / realtime.js preserve on merges, plus
+  // each person's own unread pointer for the bell).
+  const DEVICE_UI_KEYS = ['activeProjectId', 'activeStageId', 'activeAssignee', 'grouping', 'viewMode',
+    'sidebarCollapsed', 'homeView', 'currentUser', 'notificationsLastSeenAt'];
+
+  // Put the IndexedDB copy on screen right away (about 0.3 s) instead of an
+  // empty tracker while the server download runs. Returns its version or null.
+  async function hydrateFromLocalCache() {
+    if (!window.api || typeof window.api.readLocalCache !== 'function') return null;
+    let rec = null;
+    try { rec = await window.api.readLocalCache(); } catch (e) { rec = null; }
+    if (!rec || _serverConfirmed) return null;   // never step back from server data
+    let a, b;
+    try { a = JSON.parse(rec.raw); b = JSON.parse(rec.raw); } catch (e) { return null; }
+    if (!a || !Array.isArray(a.projects) || a.projects.length === 0) return null;
+    const cur = window.state || {};
+    const keep = {};
+    DEVICE_UI_KEYS.forEach(k => { if (k in cur) keep[k] = cur[k]; });
+    window.state = Object.assign({}, cur, a, keep, { bulkSelectionMode: false, bulkSelectedTaskIds: [] });
+    // The sync baseline gets its own copy (b): it must never share objects
+    // with window.state, or in-place edits would look already-synced.
+    Object.keys(window.state).forEach(k => {
+      if (!(k in b) || DEVICE_UI_KEYS.indexOf(k) !== -1) {
+        try { b[k] = JSON.parse(JSON.stringify(window.state[k] === undefined ? null : window.state[k])); } catch (e) {}
+      }
+    });
+    b.bulkSelectionMode = false;
+    b.bulkSelectedTaskIds = [];
+    window.lastSyncedState = b;
+    if (typeof window.api.adoptLocalCache === 'function') window.api.adoptLocalCache(rec.version, rec.exact);
+    else window.api.setStateVersion(rec.version);
+    _hydratedVersion = rec.version;
+    try { document.body.setAttribute('data-hours-enabled', window.state.hoursEnabled ? 'true' : 'false'); } catch (e) {}
+    try { resyncRuntimeStages(); } catch (e) {}
+    try { if (typeof renderCompanyLogo === 'function') renderCompanyLogo(); } catch (e) {}
+    try { if (typeof render === 'function') render(); } catch (e) { console.warn('[sync] render after cache load failed:', e && e.message); }
+    return rec.version;
+  }
+
+  // The full workspace no longer fits in localStorage (~5 MB per site);
+  // IndexedDB holds it (api.js). The app's own saveState() still stringifies
+  // all 12+ MB on every edit (~90 ms) only for the write to fail -- and it
+  // leaves behind whatever small copy last fit: an EMPTY workspace saved
+  // during boot, which is what every load showed first. Once the workspace
+  // is known to be too big, keep only the small device-level part in
+  // localStorage (lists, stages, "act as", sidebar... about 0.7 MB).
+  const LS_FULL_LIMIT = 4 * 1024 * 1024;
+  function workspaceTooBigForLocalStorage() {
+    return !!(window.api && window.api.localCacheBytes > LS_FULL_LIMIT);
+  }
+  function saveSlimLocalCopy() {
+    try {
+      const slim = Object.assign({}, window.state);
+      delete slim.projects;
+      slim.bulkSelectionMode = false;
+      slim.bulkSelectedTaskIds = [];
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(slim));
+    } catch (e) { /* best effort */ }
+  }
+
+  // ---- "Loading workspace" screen ------------------------------------------
+  // mode 'blank': nothing to show yet. 'refresh': the local copy is on screen
+  // (see-through) but edits wait until the server copy is confirmed, so
+  // nothing typed now can be overwritten by the download. null: done.
+  let _loadingSlowTimer = null;
+  function workspaceLoading(mode) {
+    let el = document.getElementById('sbg-workspace-loading');
+    if (!mode) {
+      if (_loadingSlowTimer) { clearTimeout(_loadingSlowTimer); _loadingSlowTimer = null; }
+      if (el) {
+        el.classList.add('sbg-wl-done');
+        setTimeout(() => { if (el.classList.contains('sbg-wl-done')) el.remove(); }, 250);
+      }
+      return;
+    }
+    if (!document.getElementById('sbg-workspace-loading-css')) {
+      const css = document.createElement('style');
+      css.id = 'sbg-workspace-loading-css';
+      css.textContent =
+        '#sbg-workspace-loading{position:fixed;inset:0;z-index:99990;display:flex;align-items:center;justify-content:center;background:#f4f5f7;transition:opacity .2s ease}' +
+        '#sbg-workspace-loading.sbg-wl-refresh{background:rgba(244,245,247,.5)}' +
+        '#sbg-workspace-loading.sbg-wl-done{opacity:0;pointer-events:none}' +
+        '#sbg-workspace-loading .sbg-wl-card{display:flex;align-items:center;gap:12px;padding:14px 20px;border-radius:10px;background:#fff;box-shadow:0 6px 24px rgba(10,37,64,.14);color:#0a2540;font:600 14px/1.3 Inter,system-ui,sans-serif;max-width:86vw}' +
+        '#sbg-workspace-loading .sbg-wl-sub{display:block;font-weight:400;font-size:12px;color:#6b7687;margin-top:2px}' +
+        '#sbg-workspace-loading .sbg-wl-spin{flex:none;width:18px;height:18px;border-radius:50%;border:2px solid #dbdfe5;border-top-color:#c8322b;animation:sbg-wl-spin .8s linear infinite}' +
+        '@keyframes sbg-wl-spin{to{transform:rotate(360deg)}}';
+      document.head.appendChild(css);
+    }
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'sbg-workspace-loading';
+      el.setAttribute('role', 'status');
+      el.setAttribute('aria-live', 'polite');
+      el.innerHTML = '<div class="sbg-wl-card"><span class="sbg-wl-spin"></span><span><span class="sbg-wl-text"></span><span class="sbg-wl-sub"></span></span></div>';
+      (document.body || document.documentElement).appendChild(el);
+    }
+    el.className = mode === 'refresh' ? 'sbg-wl-refresh' : '';
+    el.querySelector('.sbg-wl-text').textContent = mode === 'refresh' ? 'Getting the latest changes\u2026' : 'Loading workspace\u2026';
+    el.querySelector('.sbg-wl-sub').textContent = '';
+    if (!_loadingSlowTimer) {
+      _loadingSlowTimer = setTimeout(() => {
+        _loadingSlowTimer = null;
+        const sub = document.querySelector('#sbg-workspace-loading .sbg-wl-sub');
+        if (sub) sub.textContent = 'Still loading. This can take a moment on a slow connection.';
+      }, 10000);
+    }
+  }
+
+  // Boot / first sign-in: local copy on screen first, then the server copy.
+  let _workspaceLoad = null;
+  function loadWorkspace() {
+    if (_workspaceLoad) return _workspaceLoad;
+    _workspaceLoad = (async () => {
+      workspaceLoading(_hydratedVersion !== null ? 'refresh' : 'blank');
+      // Never trap anyone behind the screen if a request hangs.
+      const safety = setTimeout(() => workspaceLoading(null), 60000);
+      try {
+        if (_hydratedVersion === null && !_serverConfirmed) {
+          const v = await hydrateFromLocalCache();
+          if (v !== null) workspaceLoading('refresh');
+        }
+        // Ask "anything newer than what's on screen?" (304 = no) only when
+        // that copy is exactly the server's state at its version; otherwise
+        // it may be missing changes, so download the whole workspace.
+        const hasCopy = _hydratedVersion !== null && ((window.state && window.state.projects) || []).length > 0;
+        const canRevalidate = hasCopy && window.api.baselineExact === true && typeof window.api.stateVersion === 'number';
+        return await syncStateFromServer({ ifNoneMatch: canRevalidate ? window.api.stateVersion : undefined });
+      } finally {
+        clearTimeout(safety);
+        workspaceLoading(null);
+        _workspaceLoad = null;
+      }
+    })();
+    return _workspaceLoad;
+  }
+
+  // Called by auth-ui.js after a successful sign-in.
+  window.sbgAfterSignIn = function () {
+    // Realtime authenticates only when it connects: give the socket the new
+    // token for its next (re)connect.
+    try {
+      const sock = window.realtime && window.realtime.socket;
+      if (sock && window.auth && window.auth.token) {
+        sock.auth = Object.assign({}, sock.auth || {}, { token: window.auth.token });
+        if (!sock.connected && typeof sock.connect === 'function') sock.connect();
+      }
+    } catch (e) { /* realtime is optional */ }
+    if (_serverConfirmed) {
+      // Expired session in a running tab: the workspace is here, and every
+      // edit that failed with 401 is still dirty against lastSyncedState.
+      // Re-reading the local copy would overwrite those edits; just save.
+      scheduleApiSync();
+      return true;
+    }
+    loadWorkspace().then(afterWorkspaceLoaded);
+    return true;
+  };
+  // auth-ui.js words the expired-session notice with this.
+  Object.defineProperty(window, 'sbgWorkspaceLoaded', { get: () => _serverConfirmed, configurable: true });
 
   // ---- incremental sync ----------------------------------------------------
   let _syncInFlight = false;
@@ -639,7 +814,9 @@
     const orig = window.saveState;
     if (typeof orig !== 'function' || orig.__sbgSyncHooked) return;
     const wrapped = function () {
-      const r = orig.apply(this, arguments);
+      let r;
+      if (workspaceTooBigForLocalStorage()) saveSlimLocalCopy();
+      else r = orig.apply(this, arguments);
       scheduleApiSync();
       return r;
     };
@@ -665,42 +842,50 @@
     if (!window.lastSyncedState) {
       window.lastSyncedState = JSON.parse(JSON.stringify(window.state));
     }
-    syncStateFromServer().then(updated => {
-      if (updated) {
-        try { document.body.setAttribute('data-hours-enabled', window.state.hoursEnabled ? 'true' : 'false'); } catch (e) {}
-        window.state.sidebarCollapsed = true;
-        // MUST run before the first render: the server's stage list just
-        // replaced state.stages, and every stage-driven view reads the runtime
-        // array instead (see resyncRuntimeStages).
-        try { resyncRuntimeStages(); } catch (e) {}
-        if (typeof renderCompanyLogo === 'function') renderCompanyLogo();
+    // Not signed in: the sign-in form is up, and window.sbgAfterSignIn loads
+    // the workspace afterwards (requests now would only 401).
+    if (!(window.auth && window.auth.token)) return;
+    loadWorkspace().then(afterWorkspaceLoaded);
+  }
+
+  function afterWorkspaceLoaded(updated) {
+    if (updated) {
+      try { document.body.setAttribute('data-hours-enabled', window.state.hoursEnabled ? 'true' : 'false'); } catch (e) {}
+      window.state.sidebarCollapsed = true;
+      // MUST run before the first render: the server's stage list just
+      // replaced state.stages, and every stage-driven view reads the runtime
+      // array instead (see resyncRuntimeStages).
+      try { resyncRuntimeStages(); } catch (e) {}
+      if (typeof renderCompanyLogo === 'function') renderCompanyLogo();
+      if (typeof render === 'function') render();
+    }
+    if (window.router && typeof window.router.afterStateLoad === 'function') window.router.afterStateLoad();
+    // The guards below edit data: only run them on a server-confirmed copy,
+    // never on a local copy shown while offline.
+    if (!_serverConfirmed) return;
+    // Recurring-duplicate guard: runs once the server copy IS the sync
+    // baseline, so the removals diff-sync as ordinary deletions.
+    try {
+      const n = dedupRecurringDuplicates();
+      // Empty-leads normalizer: newer saves/clones write `leads: []`, which
+      // several aggregators treat as authoritative ("this task has no
+      // people") instead of falling back to task.assignee -- the task then
+      // vanishes from workload cards, insights, etc. An empty array is
+      // semantically identical to an absent field everywhere the fallback
+      // exists, so drop the key and every consumer heals at once.
+      let normalized = 0;
+      for (const p of (window.state.projects || [])) {
+        for (const t of (p.tasks || [])) {
+          if (t && Array.isArray(t.leads) && t.leads.length === 0) { delete t.leads; normalized++; }
+        }
+      }
+      if (n > 0 || normalized > 0) {
+        if (n > 0) console.log('[sync] recurring-duplicate guard removed ' + n + ' same-day duplicate task(s)');
+        if (normalized > 0) console.log('[sync] normalized ' + normalized + ' empty leads[] arrays (workload attribution fix)');
+        if (typeof window.saveState === 'function') window.saveState();
         if (typeof render === 'function') render();
       }
-      if (window.router && typeof window.router.afterStateLoad === 'function') window.router.afterStateLoad();
-      // Recurring-duplicate guard: runs once the server copy IS the sync
-      // baseline, so the removals diff-sync as ordinary deletions.
-      try {
-        const n = dedupRecurringDuplicates();
-        // Empty-leads normalizer: newer saves/clones write `leads: []`, which
-        // several aggregators treat as authoritative ("this task has no
-        // people") instead of falling back to task.assignee -- the task then
-        // vanishes from workload cards, insights, etc. An empty array is
-        // semantically identical to an absent field everywhere the fallback
-        // exists, so drop the key and every consumer heals at once.
-        let normalized = 0;
-        for (const p of (window.state.projects || [])) {
-          for (const t of (p.tasks || [])) {
-            if (t && Array.isArray(t.leads) && t.leads.length === 0) { delete t.leads; normalized++; }
-          }
-        }
-        if (n > 0 || normalized > 0) {
-          if (n > 0) console.log('[sync] recurring-duplicate guard removed ' + n + ' same-day duplicate task(s)');
-          if (normalized > 0) console.log('[sync] normalized ' + normalized + ' empty leads[] arrays (workload attribution fix)');
-          if (typeof window.saveState === 'function') window.saveState();
-          if (typeof render === 'function') render();
-        }
-      } catch (e) { console.warn('[sync] boot guard failed:', e && e.message); }
-    });
+    } catch (e) { console.warn('[sync] boot guard failed:', e && e.message); }
   }
 
   boot();

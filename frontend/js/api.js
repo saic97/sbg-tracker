@@ -39,48 +39,154 @@
 
   const status = { online: false, lastSync: null, lastError: null };
 
+  // Legacy localStorage version stamps (pre-IndexedDB). Removed on load so
+  // nothing can ever pair them with the stale localStorage copy again.
   const VERSION_KEY = 'sbg_state_version';
   const CACHE_FORMAT_KEY = 'sbg_state_cache_format';
-  const STORAGE_KEY = 'sbg_precon_tracker_v3';
+  try { localStorage.removeItem(VERSION_KEY); localStorage.removeItem(CACHE_FORMAT_KEY); } catch (e) {}
 
   // The server-assigned monotonic version of the state we last saw. Updated
-  // by getState(), putState() success, and the realtime
-  // state:updated handler (see realtime.js). Persisted to localStorage so
-  // the next boot can send If-None-Match and skip re-downloading the whole
-  // workspace when nothing changed (the server answers 304).
+  // by getState(), per-subdomain write success, the realtime state:updated
+  // handler (realtime.js), and boot hydration from the IndexedDB cache.
   let _stateVersion = null;
-  try {
-    const saved = localStorage.getItem(VERSION_KEY);
-    if (saved !== null && saved !== '' && !Number.isNaN(parseInt(saved, 10))) {
-      _stateVersion = parseInt(saved, 10);
-    }
-  } catch (e) {}
+  // True while window.lastSyncedState is EXACTLY the server's state at
+  // _stateVersion. Only such a copy may later be confirmed by a 304. The
+  // version is global, so a jump of more than one means a change this tab
+  // never saw (e.g. realtime was disconnected for a while): the copy can
+  // still be shown, but the next load must download the full workspace.
+  let _baselineExact = false;
 
+  // A version from a write response or a realtime event.
   function setVersion(v) {
     if (typeof v !== 'number') return;
+    if (v !== _stateVersion && v !== _stateVersion + 1) _baselineExact = false;
     _stateVersion = v;
-    // A version is cacheable only after its matching state has been stored.
-    try { localStorage.removeItem(VERSION_KEY); } catch (e) {}
+  }
+  // A version whose full state the caller has in hand (GET 200 / cached copy).
+  function setBaseline(v, exact) {
+    if (typeof v !== 'number') return;
+    _stateVersion = v;
+    _baselineExact = !!exact;
   }
 
-  function readCachedState() {
-    try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null'); }
-    catch (e) { return null; }
+  // ---- IndexedDB workspace cache ------------------------------------------
+  // The workspace (12+ MB) outgrew localStorage (~5 MB per site), so the
+  // browser could no longer keep a local copy: every load downloaded the
+  // whole workspace and showed an empty tracker until it arrived. IndexedDB
+  // holds hundreds of MB.
+  //
+  // ONE record holds the server snapshot AND the version it belongs to, and
+  // is written in a single put, so a failed or partial write can never pair
+  // old data with a newer version (the localStorage "304 trap"). The
+  // snapshot is the server baseline (window.lastSyncedState), never unsaved
+  // local edits. It is stored as a JSON string: on this workspace
+  // stringify + parse is about twice as fast as IndexedDB's structured clone
+  // of the object graph.
+  const IDB_NAME = 'sbg-tracker-cache';
+  const IDB_STORE = 'kv';
+  const IDB_KEY = 'workspace';
+  const CACHE_FORMAT = 3;
+  const CACHE_MIN_INTERVAL_MS = 10000;   // at most one ~90ms serialize per 10s
+  let _dbPromise = null;
+  let _lastStateBytes = 0;
+
+  function openDb() {
+    if (_dbPromise) return _dbPromise;
+    _dbPromise = new Promise((resolve) => {
+      try {
+        if (!window.indexedDB) return resolve(null);
+        const req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onversionchange = () => { try { db.close(); } catch (e) {} _dbPromise = null; };
+          resolve(db);
+        };
+        req.onerror = () => resolve(null);
+        req.onblocked = () => resolve(null);
+      } catch (e) { resolve(null); }
+    });
+    return _dbPromise;
   }
-  function cacheState(st) {
-    try {
-      // Invalidate first: a quota failure must never leave an old state with
-      // a newer version. Empty project lists are valid server snapshots too.
-      localStorage.removeItem(VERSION_KEY);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(st));
-      localStorage.setItem(CACHE_FORMAT_KEY, '2');
-      if (typeof _stateVersion === 'number') localStorage.setItem(VERSION_KEY, String(_stateVersion));
-      return true;
-    } catch (e) {
-      try { localStorage.removeItem(VERSION_KEY); } catch (e2) {}
-      return false;
+
+  // Resolves { ok, result }; never rejects (a cache must not break the app).
+  function idbRun(mode, op) {
+    return openDb().then(db => new Promise((resolve) => {
+      if (!db) return resolve({ ok: false });
+      try {
+        const tx = db.transaction(IDB_STORE, mode);
+        const req = op(tx.objectStore(IDB_STORE));
+        let result;
+        if (req) req.onsuccess = () => { result = req.result; };
+        tx.oncomplete = () => resolve({ ok: true, result });
+        tx.onerror = () => resolve({ ok: false });
+        tx.onabort = () => resolve({ ok: false });
+      } catch (e) { resolve({ ok: false }); }
+    }));
+  }
+
+  async function readLocalCache() {
+    const r = await idbRun('readonly', s => s.get(IDB_KEY));
+    const rec = r.ok ? r.result : null;
+    if (!rec || rec.format !== CACHE_FORMAT || typeof rec.version !== 'number' || typeof rec.raw !== 'string') return null;
+    _lastStateBytes = rec.raw.length;
+    return { version: rec.version, exact: rec.exact === true, raw: rec.raw, savedAt: rec.savedAt || 0 };
+  }
+
+  function clearLocalCache() {
+    return idbRun('readwrite', s => s.delete(IDB_KEY)).then(r => r.ok);
+  }
+
+  let _cacheTimer = null;
+  let _cacheDirty = false;
+  let _lastCacheWrite = 0;
+
+  function writeCacheNow() {
+    _cacheDirty = false;
+    const snap = window.lastSyncedState || window.state;
+    const count = snap && Array.isArray(snap.projects) ? snap.projects.length : 0;
+    // Never record an empty workspace as current (the empty-workspace trap).
+    // Skipping is safe: an older record is still paired with its own version,
+    // so the next load simply downloads the newer server copy.
+    if (!count || typeof _stateVersion !== 'number') return Promise.resolve(false);
+    let raw;
+    try { raw = JSON.stringify(snap); } catch (e) { return Promise.resolve(false); }
+    _lastStateBytes = raw.length;
+    _lastCacheWrite = Date.now();
+    const rec = { format: CACHE_FORMAT, version: _stateVersion, exact: _baselineExact, savedAt: _lastCacheWrite, raw };
+    return idbRun('readwrite', s => s.put(rec, IDB_KEY)).then(r => r.ok);
+  }
+
+  function flushCacheWhenIdle() {
+    _cacheTimer = null;
+    if (!_cacheDirty) return;
+    if (typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(() => { if (_cacheDirty) writeCacheNow(); }, { timeout: 5000 });
+    } else {
+      writeCacheNow();
     }
   }
+
+  // Callers (server loads, realtime merges, finished sync passes) mark the
+  // cache dirty; the write is throttled and runs when the browser is idle.
+  function cacheState() {
+    _cacheDirty = true;
+    if (_cacheTimer) return true;
+    const wait = Math.max(1500, CACHE_MIN_INTERVAL_MS - (Date.now() - _lastCacheWrite));
+    _cacheTimer = setTimeout(flushCacheWhenIdle, wait);
+    return true;
+  }
+
+  // Leaving the tab (switching away, closing it): write right away so the
+  // next load starts from the freshest copy.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'hidden' || !_cacheDirty) return;
+    if (_cacheTimer) { clearTimeout(_cacheTimer); _cacheTimer = null; }
+    writeCacheNow();
+  });
   // We only want to surface the conflict banner once per occurrence; the
   // saveState debounce can fire multiple PUTs in flight and we don't want to
   // alert N times for the same underlying staleness.
@@ -99,15 +205,24 @@
     const res = await fetch(BASE + path, { ...opts, headers });
     if (res.status === 304 && opts.allow304) return null;
     if (res.status === 401) {
-      // Token expired or invalid -- clear and reload to trigger re-auth.
+      // Session expired or revoked. This used to call clearSession() and THEN
+      // test `auth.user` to decide whether to reload -- but clearSession()
+      // nulls auth.user, so the reload never ran: no sign-in screen, every
+      // save failed silently while realtime kept showing teammates' edits,
+      // and a user worked for days without saving. Now the sign-in form
+      // opens over the app WITHOUT reloading, so this tab keeps the edits
+      // and saves them after sign-in (see window.sbgAfterSignIn).
+      const hadSession = !!token;
       if (window.auth && typeof window.auth.clearSession === 'function') {
         window.auth.clearSession();
       }
-      // Don't reload during the very first sync (auth-ui handles the overlay).
-      if (window.auth && window.auth.user) {
-        location.reload();
+      // No token at all = first visit; auth-ui's checkSession shows the form.
+      if (hadSession && window.auth && typeof window.auth.showLogin === 'function') {
+        window.auth.showLogin({ reason: 'expired' });
       }
-      throw new Error('not authenticated');
+      const err = new Error('not authenticated');
+      err.status = 401;
+      throw err;
     }
     if (!res.ok) {
       // Parse the JSON body if any so callers can inspect `code` / `state`
@@ -206,7 +321,10 @@
     _refetchInFlight = (async () => {
       try {
         const r = await api.getState({ force: true });
-        if (r && r.state) applyServerState(r.state);
+        if (r && r.state) {
+          applyServerState(r.state);
+          if (typeof r.version === 'number') setBaseline(r.version, true);
+        }
         return true;
       } catch (e) {
         console.warn('[api] state refetch after conflict failed:', e.message);
@@ -290,29 +408,36 @@
     showConflictBanner,
     get stateVersion() { return _stateVersion; },
     setStateVersion(v) { setVersion(v); },
-    // Store state before its version; quota failures leave no reusable ETag.
-    cacheState(st) { return cacheState(st || window.state); },
+    // Marks the IndexedDB copy stale; the (throttled) write stores the server
+    // baseline + its version as one record. The argument is ignored and kept
+    // for older callers.
+    cacheState(st) { return cacheState(st); },
+    // Boot hydration (sync-integration.js): { version, exact, raw } or null,
+    // then adoptLocalCache() once that copy is window.state/lastSyncedState.
+    readLocalCache,
+    adoptLocalCache(version, exact) { setBaseline(version, exact); },
+    // Call right after installing a full GET /api/state response as
+    // window.lastSyncedState: it is then the exact server state at `version`.
+    markBaselineExact(version) { setBaseline(typeof version === 'number' ? version : _stateVersion, true); },
+    // May the copy on screen be revalidated with If-None-Match (304)?
+    get baselineExact() { return _baselineExact; },
+    // Logout on a shared computer: don't leave the workspace copy behind.
+    clearLocalCache,
+    // Size of the last cached/hydrated workspace, in characters (0 = unknown).
+    get localCacheBytes() { return _lastStateBytes; },
 
-    // Coarse state-blob endpoint. Sends If-None-Match with the version we
-    // already hold; when the server still has that version it answers 304
-    // and we return null ("nothing newer") instead of re-downloading the
-    // whole workspace. Only do that when a local copy actually exists to
-    // serve from.
+    // Coarse state-blob endpoint. Pass opts.ifNoneMatch = the version of the
+    // copy ALREADY ON SCREEN (hydrated from IndexedDB); the server answers
+    // 304 when nothing changed and we return null ("nothing newer") instead
+    // of re-downloading the whole workspace. Without it: full download.
     getState: async (opts = {}) => {
       const headers = {};
-      const cached = readCachedState();
-      let cachedVersion = null, cacheFormat = null;
-      try {
-        cachedVersion = localStorage.getItem(VERSION_KEY);
-        cacheFormat = localStorage.getItem(CACHE_FORMAT_KEY);
-      } catch (e) {}
-      // Old builds could pair stale data with the latest version. Full-fetch
-      // those caches once on upgrade; empty caches also always revalidate.
-      if (!opts.force && cacheFormat === '2' && cached && Array.isArray(cached.projects) && cached.projects.length > 0 &&
-          typeof _stateVersion === 'number' && cachedVersion === String(_stateVersion)) {
-        headers['If-None-Match'] = '"v' + _stateVersion + '"';
-      }
+      const conditional = !opts.force && typeof opts.ifNoneMatch === 'number';
+      if (conditional) headers['If-None-Match'] = '"v' + opts.ifNoneMatch + '"';
       const r = await request('/api/state', { headers, allow304: true });
+      // Exactness is declared by whoever installs a full response as
+      // lastSyncedState (markBaselineExact); a 304 leaves the copy on screen
+      // as exact as it was when the request went out.
       if (r && typeof r.version === 'number') setVersion(r.version);
       return r;
     },
