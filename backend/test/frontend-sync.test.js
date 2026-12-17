@@ -15,10 +15,44 @@ const response = (body, status = 200) => ({
   json: async () => clone(body), text: async () => JSON.stringify(body),
 });
 
-function browser(state = initial(), storage = new Map()) {
+// Minimal IndexedDB stand-in (one object store), asynchronous like the real one.
+function fakeIndexedDB(records = new Map()) {
+  const idb = { records, failPuts: false };
+  const later = fn => Promise.resolve().then(fn);
+  idb.open = () => {
+    const req = {};
+    later(() => {
+      req.result = {
+        objectStoreNames: { contains: () => true },
+        createObjectStore() {},
+        transaction() {
+          const tx = {};
+          const finish = (r, value, ok = true) => later(() => {
+            if (!ok) { if (tx.onabort) tx.onabort(); return; }
+            r.result = value; if (r.onsuccess) r.onsuccess();
+            later(() => tx.oncomplete && tx.oncomplete());
+          });
+          tx.objectStore = () => ({
+            get(k) { const r = {}; finish(r, records.has(k) ? clone(records.get(k)) : undefined); return r; },
+            put(v, k) { const r = {}; if (idb.failPuts) finish(r, undefined, false); else { records.set(k, clone(v)); finish(r, k); } return r; },
+            delete(k) { const r = {}; records.delete(k); finish(r, undefined); return r; },
+          });
+          return tx;
+        },
+      };
+      if (req.onsuccess) req.onsuccess();
+    });
+    return req;
+  };
+  return idb;
+}
+const settle = async () => { for (let i = 0; i < 30; i++) await new Promise(r => setImmediate(r)); };
+const cacheRecord = (state, version, exact = true) => ({ format: 3, version, exact, savedAt: 1, raw: JSON.stringify(state) });
+
+function browser(state = initial(), storage = new Map(), indexedDB = null) {
   const handlers = {}, timers = [];
-  const element = () => ({ classList: { add() {}, toggle() {} }, style: {},
-    querySelector: () => element(), addEventListener() {}, appendChild() {}, remove() {} });
+  const element = () => ({ classList: { add() {}, toggle() {}, contains: () => false }, style: {},
+    querySelector: () => element(), addEventListener() {}, appendChild() {}, remove() {}, setAttribute() {} });
   const context = {
     console: { log() {}, warn() {} }, state: clone(state),
     setTimeout: fn => { timers.push(fn); return timers.length; }, clearTimeout() {}, setInterval() {},
@@ -27,8 +61,11 @@ function browser(state = initial(), storage = new Map()) {
       body: element(), addEventListener: (event, fn) => { handlers[event] = fn; } },
     localStorage: { getItem: k => storage.get(k) ?? null,
       setItem: (k, v) => storage.set(k, String(v)), removeItem: k => storage.delete(k) },
+    location: { reload() { context.__reloaded = true; } },
     api: { enabled: false },
+    __timers: timers, __handlers: handlers,
   };
+  if (indexedDB) context.indexedDB = indexedDB;
   context.window = context;
   vm.createContext(context);
   context.load = name => vm.runInContext(fs.readFileSync(path.join(__dirname, '../../frontend/js', name), 'utf8'), context);
@@ -142,34 +179,124 @@ test('a conflicting sync stops before later stale tasks can be submitted', async
   assert.equal(calls, 1);
 });
 
-test('startup stores fetched data with its version before the next conditional load', async () => {
-  const storage = new Map([['sbg_precon_tracker_v3', JSON.stringify(initial())], ['sbg_state_version', '1']]);
-  const b = browser(initial(), storage); const remote = initial(); remote.projects[0].name = 'New name';
+test('fetched data is stored in IndexedDB with its version; the next load shows it and a 304 confirms it', async () => {
+  const idb = fakeIndexedDB();
+  const remote = initial(); remote.projects[0].name = 'New name';
+  // First visit: full download; the copy is written (flushed when the tab is hidden).
+  const a = browser(initial(), new Map(), idb);
+  a.fetch = async url => url.endsWith('/health') ? response({ ok: true }) : response({ state: remote, version: 2 });
+  a.load('api.js'); a.api.enabled = false; a.load('sync-integration.js'); a.api.enabled = true;
+  assert.equal(await a.syncStateFromServer(), true);
+  a.document.visibilityState = 'hidden'; a.__handlers.visibilitychange(); await settle();
+  const rec = idb.records.get('workspace');
+  assert.equal(rec.version, 2);
+  assert.equal(rec.exact, true);
+  assert.equal(JSON.parse(rec.raw).projects[0].name, 'New name');
+  // Next visit: the stored copy is on screen before the server answers; 304 confirms it.
+  const b = browser(initial(), new Map(), idb); const sent = [];
+  b.auth = { token: 'test', user: { id: 'u' } };
   b.fetch = async (url, opts) => {
     if (url.endsWith('/health')) return response({ ok: true });
+    sent.push(opts.headers['If-None-Match']); return response(null, 304);
+  };
+  b.load('api.js'); b.load('sync-integration.js'); await settle();
+  assert.deepEqual(sent, ['"v2"']);
+  assert.equal(b.state.projects[0].name, 'New name');
+  assert.equal(b.api.stateVersion, 2);
+  assert.equal(b.sbgWorkspaceLoaded, true);
+  assert.notEqual(b.state.projects, b.lastSyncedState.projects, 'the sync baseline must not share objects with live state');
+});
+
+test('a failed IndexedDB write keeps the old copy paired with its own version', async () => {
+  const idb = fakeIndexedDB(new Map([['workspace', cacheRecord(initial(), 1)]]));
+  const remote = initial(); remote.projects[0].name = 'New name';
+  const a = browser(initial(), new Map(), idb);
+  a.fetch = async url => url.endsWith('/health') ? response({ ok: true }) : response({ state: remote, version: 2 });
+  a.load('api.js'); a.api.enabled = false; a.load('sync-integration.js'); a.api.enabled = true;
+  idb.failPuts = true;
+  await a.syncStateFromServer();
+  a.document.visibilityState = 'hidden'; a.__handlers.visibilitychange(); await settle();
+  const rec = idb.records.get('workspace');
+  assert.equal(rec.version, 1);
+  assert.equal(JSON.parse(rec.raw).projects[0].name, 'Project');
+  // The next load revalidates against v1, so the server sends v2 instead of a false 304.
+  const b = browser(initial(), new Map(), idb); const sent = [];
+  b.auth = { token: 'test', user: { id: 'u' } };
+  b.fetch = async (url, opts) => {
+    if (url.endsWith('/health')) return response({ ok: true });
+    sent.push(opts.headers['If-None-Match']);
     return opts.headers['If-None-Match'] === '"v2"' ? response(null, 304) : response({ state: remote, version: 2 });
   };
-  b.load('api.js'); b.api.enabled = false; b.load('sync-integration.js'); b.api.enabled = true;
-  await b.syncStateFromServer();
-  assert.equal(JSON.parse(storage.get('sbg_precon_tracker_v3')).projects[0].name, 'New name');
-  assert.equal(storage.get('sbg_state_version'), '2');
-  b.state = JSON.parse(storage.get('sbg_precon_tracker_v3'));
-  assert.equal(await b.syncStateFromServer(), false);
+  b.load('api.js'); b.load('sync-integration.js'); await settle();
+  assert.deepEqual(sent, ['"v1"']);
   assert.equal(b.state.projects[0].name, 'New name');
 });
 
-test('failed cache persistence cannot pair old data with a newer version', async () => {
-  const b = browser(); const headers = [];
+test('a copy that missed a change is shown, but the next load downloads everything instead of trusting a 304', async () => {
+  const idb = fakeIndexedDB();
+  const a = browser(initial(), new Map(), idb);
+  a.fetch = async url => url.endsWith('/health') ? response({ ok: true }) : response({ state: initial(), version: 2 });
+  a.load('api.js'); a.api.enabled = false; a.load('sync-integration.js'); a.api.enabled = true;
+  await a.syncStateFromServer();
+  a.api.setStateVersion(3);   // contiguous realtime update: still exact
+  assert.equal(a.api.baselineExact, true);
+  a.api.setStateVersion(6);   // versions 4-5 never arrived (realtime was disconnected)
+  assert.equal(a.api.baselineExact, false);
+  a.document.visibilityState = 'hidden'; a.__handlers.visibilitychange(); await settle();
+  assert.equal(idb.records.get('workspace').exact, false);
+  const b = browser(initial(), new Map(), idb); const sent = [];
+  b.auth = { token: 'test', user: { id: 'u' } };
   b.fetch = async (url, opts) => {
     if (url.endsWith('/health')) return response({ ok: true });
-    headers.push(opts.headers); return response({ state: initial(), version: 2 });
+    sent.push(opts.headers['If-None-Match']); return response({ state: initial(), version: 6 });
   };
-  b.load('api.js'); b.api.setStateVersion(1); b.api.cacheState(b.state);
-  await b.api.getState(); // version 2 is not cacheable before storing its data
-  b.localStorage.setItem = () => { throw Error('quota'); };
-  assert.equal(b.api.cacheState(b.state), false);
-  await b.api.getState();
-  assert.equal(headers[1]['If-None-Match'], undefined);
+  b.load('api.js'); b.load('sync-integration.js'); await settle();
+  assert.deepEqual(sent, [undefined]);
+  assert.equal(b.api.baselineExact, true, 'the full download is exact again');
+});
+
+test('an empty workspace is never stored as the local copy', async () => {
+  const idb = fakeIndexedDB(new Map([['workspace', cacheRecord(initial(), 1)]]));
+  const a = browser(initial(), new Map(), idb);
+  a.fetch = async url => url.endsWith('/health') ? response({ ok: true }) : response({ state: { projects: [] }, version: 2 });
+  a.load('api.js'); a.api.enabled = false; a.load('sync-integration.js'); a.api.enabled = true;
+  await a.syncStateFromServer();
+  a.document.visibilityState = 'hidden'; a.__handlers.visibilitychange(); await settle();
+  assert.equal(idb.records.get('workspace').version, 1);
+});
+
+test('an expired session opens sign-in in place: no reload, and the request fails as 401', async () => {
+  const b = browser(); let shown = null;
+  b.auth = { token: 'old', user: { id: 'u' }, clearSession() { this.token = null; this.user = null; }, showLogin(o) { shown = o; } };
+  b.fetch = async url => url.endsWith('/health') ? response({ ok: true }) : response({ error: 'expired' }, 401);
+  b.load('api.js');
+  await assert.rejects(b.api.putTaskState('p1', { id: 't1' }), e => e.status === 401);
+  assert.equal(shown && shown.reason, 'expired');
+  assert.equal(b.auth.token, null);
+  assert.equal(b.__reloaded, undefined, 'reloading would throw away the unsaved edits');
+  // No session at all (first visit): auth-ui's own session check shows the form.
+  shown = null;
+  await assert.rejects(b.api.getState(), e => e.status === 401);
+  assert.equal(shown, null);
+});
+
+test('signing in again after an expiry saves the edits that failed, without reloading the workspace', async () => {
+  const b = browser(); const puts = [];
+  b.auth = { token: 'new', user: { id: 'u' } };
+  b.fetch = async (url, opts) => {
+    if (url.endsWith('/health')) return response({ ok: true });
+    if (opts.method === 'PUT') { puts.push(JSON.parse(opts.body)); return response({ ok: true, version: 3 }); }
+    return response({ state: initial(), version: 2 });
+  };
+  b.load('api.js'); b.api.enabled = false; b.load('sync-integration.js'); b.api.enabled = true;
+  await b.syncStateFromServer();
+  b.state.projects[0].tasks[0].title = 'Edited while signed out';   // its save had failed with 401
+  b.sbgAfterSignIn();
+  b.__timers.pop()();   // the debounced sync pass
+  await settle();
+  assert.equal(puts.length, 1);
+  assert.equal(puts[0].task.title, 'Edited while signed out');
+  assert.equal(b.state.projects[0].tasks[0].title, 'Edited while signed out');
 });
 
 test('legacy and empty caches fetch full state even when their saved version matches', async () => {
@@ -185,6 +312,7 @@ test('legacy and empty caches fetch full state even when their saved version mat
       return response({ state: initial(), version: 2 });
     };
     b.load('api.js');
+    assert.equal(storage.has('sbg_state_version'), false, 'legacy version stamps are dropped on load');
     const loaded = await b.api.getState();
     assert.equal(conditional, undefined);
     assert.equal(loaded.state.projects.length, 1);

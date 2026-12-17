@@ -48,10 +48,33 @@
       }
     },
     clearSession() {
+      // Remember who was signed in so an expired-session prompt can prefill
+      // the email field (memory only, never persisted).
+      if (this.user && this.user.email) this._lastEmail = this.user.email;
       this.token = null;
       this.user = null;
       localStorage.removeItem(TOKEN_KEY);
       localStorage.removeItem(USER_KEY);
+    },
+    // Open the sign-in form over the running app WITHOUT reloading, so the
+    // tab keeps its unsaved edits (api.js calls this on a 401). After
+    // sign-in, window.sbgAfterSignIn (sync-integration.js) saves them.
+    showLogin(opts = {}) {
+      const overlay = document.getElementById('sbg-auth-overlay');
+      if (!overlay) return;
+      const notice = document.getElementById('sbg-login-notice');
+      if (notice) {
+        // window.sbgWorkspaceLoaded (sync-integration.js): this tab has been
+        // working with server data, so it may hold edits that failed to save.
+        notice.textContent = opts.reason !== 'expired' ? ''
+          : (window.sbgWorkspaceLoaded
+            ? 'Your session expired, so your latest changes are not saved yet. Sign in to save them. Keep this tab open, and don\u2019t refresh it until you\u2019ve signed in.'
+            : 'Your session expired. Please sign in again.');
+        notice.style.display = notice.textContent ? '' : 'none';
+      }
+      const form = document.getElementById('sbg-login-form');
+      if (form && form.email && !form.email.value && this._lastEmail) form.email.value = this._lastEmail;
+      show();
     },
     async logout() {
       try {
@@ -63,6 +86,12 @@
         }
       } catch (e) { /* ignore */ }
       this.clearSession();
+      // Shared computers: don't leave the workspace copy behind.
+      try {
+        if (window.api && typeof window.api.clearLocalCache === 'function') {
+          await Promise.race([window.api.clearLocalCache(), new Promise(r => setTimeout(r, 1000))]);
+        }
+      } catch (e) { /* ignore */ }
       location.reload();
     },
   };
@@ -96,6 +125,7 @@
       .sbg-auth-submit:disabled { opacity: 0.5; cursor: wait; }
       .sbg-auth-error { color: #c8322b; font-size: 13px; margin-top: 12px; min-height: 16px; }
       .sbg-auth-hint  { color: #6b7687; font-size: 12px; margin-top: 14px; line-height: 1.5; }
+      .sbg-auth-notice { background: #fff6e5; border: 1px solid #f0c36d; color: #5c4400; border-radius: 4px; padding: 10px 12px; font-size: 13px; line-height: 1.45; margin-bottom: 14px; }
       .sbg-auth-card form.hidden { display: none; }
     `;
     const style = document.createElement('style');
@@ -109,6 +139,7 @@
       <div class="sbg-auth-card">
         <h1>SBG Tracker</h1>
         <div class="sbg-auth-sub">Sign in to continue</div>
+        <div class="sbg-auth-notice" id="sbg-login-notice" style="display:none"></div>
         <div class="sbg-auth-tabs">
           <button type="button" data-tab="login" class="active">Sign in</button>
           <button type="button" data-tab="signup" id="sbg-signup-tab">Create account</button>
@@ -155,6 +186,18 @@
     }));
   }
 
+  // After a successful sign-in. The sync layer decides: an expired session in
+  // a running tab only needs to save the edits waiting in memory (re-reading
+  // the local copy would overwrite them), while a first sign-in loads the
+  // workspace.
+  function afterSignIn() {
+    const notice = document.getElementById('sbg-login-notice');
+    if (notice) { notice.textContent = ''; notice.style.display = 'none'; }
+    if (typeof window.sbgAfterSignIn === 'function') { window.sbgAfterSignIn(); return; }
+    if (typeof loadState === 'function') loadState();
+    if (typeof syncStateFromServer === 'function') syncStateFromServer().then(() => typeof render === 'function' && render());
+  }
+
   async function handleLogin(e) {
     e.preventDefault();
     const errEl = document.getElementById('sbg-login-error');
@@ -171,9 +214,7 @@
       if (!r.ok) throw new Error(data.error || 'login failed');
       auth.setSession(data);
       hide();
-      // Re-trigger the app's state load now that we're authed.
-      if (typeof loadState === 'function') loadState();
-      if (typeof syncStateFromServer === 'function') syncStateFromServer().then(() => typeof render === 'function' && render());
+      afterSignIn();
     } catch (err) {
       errEl.textContent = err.message;
     } finally {
@@ -199,8 +240,7 @@
       if (!r.ok) throw new Error(data.error || 'signup failed');
       auth.setSession(data);
       hide();
-      if (typeof loadState === 'function') loadState();
-      if (typeof syncStateFromServer === 'function') syncStateFromServer().then(() => typeof render === 'function' && render());
+      afterSignIn();
     } catch (err) {
       errEl.textContent = err.message;
     } finally {
@@ -230,7 +270,12 @@
     if (!auth.token) { show(); return; }
     try {
       const r = await fetch(BASE + '/api/auth/me', { headers: { 'Authorization': 'Bearer ' + auth.token } });
-      if (!r.ok) { auth.clearSession(); show(); return; }
+      if (!r.ok) {
+        auth.clearSession();
+        if (r.status === 401) auth.showLogin({ reason: 'expired' });   // says why + prefills the email
+        else show();
+        return;
+      }
       const { user } = await r.json();
       auth.user = user;
       localStorage.setItem(USER_KEY, JSON.stringify(user));
